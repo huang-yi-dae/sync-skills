@@ -275,3 +275,32 @@ fn is_hidden(path: &Path) -> bool {
 
     false
 }
+
+
+/// Create the `remote.md` marker file in a remote-managed skill directory.
+/// This prevents accidental reverse-sync back into the remote SSOT.
+pub fn create_remote_marker(dir: &Path) -> Result<(), String> {
+    let marker = dir.join("remote.md");
+    if !marker.exists() {
+        fs::write(
+            &marker,
+            "# Remote Skill\n\nThis skill is managed by the Skill Market remote SSOT.\n",
+        )
+        .map_err(|e| format!("Failed to create remote.md marker: {}", e))?;
+    }
+    Ok(())
+}
+
+/// Check if a skill directory is managed by the remote SSOT flow.
+#[allow(dead_code)] // Reserved for future remote-skill UI flags
+pub fn is_remote_skill(dir: &Path) -> bool {
+    dir.join("remote.md").exists()
+}
+
+/// Remote SSOT path for a market-specific skill.
+/// Remote skills never live under tool-scanned `skills/` trees.
+pub fn remote_ssot_path(market_id: i64, skill_name: &str) -> Result<PathBuf, String> {
+    validate_skill_name(skill_name)?;
+    let base = ssot_base()?;
+    Ok(base.join("_remote").join(market_id.to_string()).join(skill_name))
+}

@@ -391,7 +391,40 @@ impl Database {
 
         // Create dismissed_updates table (for ignoring specific tool changes)
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS dismissed_updates (
+            "CREATE TABLE IF NOT EXISTS markets (
+    id              INTEGER PRIMARY KEY,
+    provider        TEXT    NOT NULL,
+    owner           TEXT    NOT NULL,
+    name            TEXT    NOT NULL,
+    branch          TEXT    NOT NULL DEFAULT 'main',
+    enabled         INTEGER NOT NULL DEFAULT 1,
+    last_indexed_at TEXT,
+    last_checked_at TEXT,
+    created_at      TEXT    NOT NULL DEFAULT (datetime('now')),
+    updated_at      TEXT    NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(provider, owner, name, branch)
+);
+
+CREATE TABLE IF NOT EXISTS remote_skills (
+    id                    INTEGER PRIMARY KEY,
+    market_id             INTEGER NOT NULL REFERENCES markets(id) ON DELETE CASCADE,
+    skill_name            TEXT    NOT NULL,
+    description           TEXT,
+    remote_url            TEXT    NOT NULL,
+    ssot_path             TEXT    NOT NULL,
+    remote_content_hash   TEXT    NOT NULL,
+    remote_core_hash      TEXT    NOT NULL,
+    is_installed          INTEGER NOT NULL DEFAULT 0,
+    installed_at          TEXT,
+    created_at            TEXT    NOT NULL DEFAULT (datetime('now')),
+    updated_at            TEXT    NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(market_id, skill_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_remote_skills_market ON remote_skills(market_id);
+CREATE INDEX IF NOT EXISTS idx_remote_skills_installed ON remote_skills(is_installed);
+
+CREATE TABLE IF NOT EXISTS dismissed_updates (
                 id              INTEGER PRIMARY KEY AUTOINCREMENT,
                 skill_id        INTEGER NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
                 tool_id         INTEGER NOT NULL REFERENCES tools(id) ON DELETE CASCADE,
@@ -435,6 +468,29 @@ impl Database {
             .map_err(|e| format!("Failed to seed tool {}: {}", name, e))?;
         }
 
+        // Seed built-in Skill Markets if none exist yet.
+        {
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM markets", [], |row| row.get(0))
+                .unwrap_or(0);
+            if count == 0 {
+                let now = chrono::Utc::now().to_rfc3339();
+                let markets = [
+                    ("anthropic-skills", "anthropics", "skills", "main", "standard"),
+                    ("superpowers-skills", "obra", "superpowers", "main", "standard"),
+                    ("mattpocock-skills", "mattpocock", "skills", "main", "standard"),
+                    ("andrej-karpathy-skill", "multica-ai", "andrej-karpathy-skills", "main", "nonstandard"),
+                    ("khazix-skills", "KKKKhazix", "khazix-skills", "main", "nonstandard"),
+                ];
+                for (_template_id, owner, name, branch, _kind) in markets {
+                    let id = crate::hash::compute_id_hash(&format!("github/{}/{}", owner, name));
+                    let _ = conn.execute(
+                        "INSERT OR IGNORE INTO markets (id, provider, owner, name, branch, enabled, last_indexed_at, last_checked_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                        params![id, "github", owner, name, branch, true, None::<String>, None::<String>, now, now],
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1077,7 +1133,78 @@ impl Database {
     }
 
     /// Get a tool's name by ID (for logging before deletion)
-    pub fn get_tool_name(&self, tool_id: i64) -> Result<String, String> {
+    
+    // ==================== Skill Market ====================
+
+    pub fn list_markets(&self) -> Result<Vec<crate::market::Market>, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Lock error: {}", e))?;
+        let mut stmt = conn.prepare("SELECT id, provider, owner, name, branch, enabled, last_indexed_at, last_checked_at, created_at, updated_at FROM markets ORDER BY updated_at DESC").map_err(|e| format!("Prepare error: {}", e))?;
+        let rows = stmt.query_map([], |row| {
+            Ok(crate::market::Market {
+                id: row.get(0)?,
+                provider: row.get(1)?,
+                owner: row.get(2)?,
+                name: row.get(3)?,
+                branch: row.get(4)?,
+                enabled: row.get(5)?,
+                last_indexed_at: row.get(6)?,
+                last_checked_at: row.get(7)?,
+                created_at: row.get(8)?,
+                updated_at: row.get(9)?,
+            })
+        }).map_err(|e| format!("Query error: {}", e))?;
+        let mut markets = Vec::new();
+        for row in rows { markets.push(row.map_err(|e| format!("Row error: {}", e))?); }
+        Ok(markets)
+    }
+
+    pub fn add_market(&self, market: &crate::market::Market) -> Result<crate::market::Market, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Lock error: {}", e))?;
+        conn.execute(
+            "INSERT INTO markets (id, provider, owner, name, branch, enabled, last_indexed_at, last_checked_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![market.id, market.provider, market.owner, market.name, market.branch, market.enabled, market.last_indexed_at, market.last_checked_at, market.created_at, market.updated_at],
+        ).map_err(|e| format!("Failed to add market: {}", e))?;
+        Ok(market.clone())
+    }
+
+    pub fn update_market(&self, market: &crate::market::Market) -> Result<crate::market::Market, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Lock error: {}", e))?;
+        conn.execute(
+            "UPDATE markets SET provider=?1, owner=?2, name=?3, branch=?4, enabled=?5, last_indexed_at=?6, last_checked_at=?7, updated_at=?8 WHERE id=?9",
+            params![market.provider, market.owner, market.name, market.branch, market.enabled, market.last_indexed_at, market.last_checked_at, market.updated_at, market.id],
+        ).map_err(|e| format!("Failed to update market: {}", e))?;
+        Ok(market.clone())
+    }
+
+    pub fn delete_market(&self, market_id: i64) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| format!("Lock error: {}", e))?;
+        conn.execute("DELETE FROM markets WHERE id=?1", params![market_id]).map_err(|e| format!("Failed to delete market: {}", e))?;
+        Ok(())
+    }
+
+    pub fn upsert_remote_skill(&self, skill: &crate::market::RemoteSkill) -> Result<crate::market::RemoteSkill, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Lock error: {}", e))?;
+        conn.execute(
+            "INSERT INTO remote_skills (id, market_id, skill_name, description, remote_url, ssot_path, remote_content_hash, remote_core_hash, is_installed, installed_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(market_id, skill_name) DO UPDATE SET description=excluded.description, remote_url=excluded.remote_url, ssot_path=excluded.ssot_path, remote_content_hash=excluded.remote_content_hash, remote_core_hash=excluded.remote_core_hash, is_installed=excluded.is_installed, installed_at=excluded.installed_at, updated_at=excluded.updated_at",
+            params![skill.id, skill.market_id, skill.skill_name, skill.description, skill.remote_url, skill.ssot_path, skill.remote_content_hash, skill.remote_core_hash, skill.is_installed, skill.installed_at, skill.created_at, skill.updated_at],
+        ).map_err(|e| format!("Failed to upsert remote skill: {}", e))?;
+        Ok(skill.clone())
+    }
+
+    pub fn list_remote_skills(&self, market_id: Option<i64>) -> Result<Vec<crate::market::RemoteSkill>, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Lock error: {}", e))?;
+        let mut stmt = if let Some(_mid) = market_id {
+            conn.prepare("SELECT id, market_id, skill_name, description, remote_url, ssot_path, remote_content_hash, remote_core_hash, is_installed, installed_at, created_at, updated_at FROM remote_skills WHERE market_id=?1 ORDER BY skill_name").map_err(|e| format!("Prepare error: {}", e))?
+        } else {
+            conn.prepare("SELECT id, market_id, skill_name, description, remote_url, ssot_path, remote_content_hash, remote_core_hash, is_installed, installed_at, created_at, updated_at FROM remote_skills ORDER BY market_id, skill_name").map_err(|e| format!("Prepare error: {}", e))?
+        };
+        let map_fn = |row: &rusqlite::Row| -> Result<crate::market::RemoteSkill, rusqlite::Error> { Ok(crate::market::RemoteSkill { id: row.get(0)?, market_id: row.get(1)?, skill_name: row.get(2)?, description: row.get(3)?, remote_url: row.get(4)?, ssot_path: row.get(5)?, remote_content_hash: row.get(6)?, remote_core_hash: row.get(7)?, is_installed: row.get(8)?, installed_at: row.get(9)?, created_at: row.get(10)?, updated_at: row.get(11)? }) };        let rows = if let Some(mid) = market_id { stmt.query_map(params![mid], map_fn).map_err(|e| format!("Query error: {}", e))? } else { stmt.query_map([], map_fn).map_err(|e| format!("Query error: {}", e))? };
+        let mut skills = Vec::new();
+        for row in rows { skills.push(row.map_err(|e| format!("Row error: {}", e))?); }
+        Ok(skills)
+    }
+pub fn get_tool_name(&self, tool_id: i64) -> Result<String, String> {
         let conn = self.conn.lock().map_err(|e| format!("Lock error: {}", e))?;
         conn.query_row(
             "SELECT name FROM tools WHERE id = ?1",
@@ -1448,3 +1575,9 @@ impl Database {
         Ok(())
     }
 }
+
+
+
+
+
+
