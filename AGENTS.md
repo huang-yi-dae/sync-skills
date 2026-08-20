@@ -25,7 +25,10 @@ Tauri v2 桌面应用（Rust + React 19 + TypeScript + SQLite），用于跨 AI 
 - 问题追踪与解决记录：`docs/testing-issues-triage.md`
 - 市场 UI 改造设计与执行手册：`docs/market-ui-redesign.md`、`docs/market-ui-impl-guide.md`
 - UI 评审报告：`docs/ui-review-2026-08-08.md`
+- 接手 / 5 分钟入门：`docs/HANDOFF.md`
+- 变更日志：`docs/CHANGELOG.md`
 - 用户文档：`README.md`（中 / 英 / 日）
 
 ## 不要提交
-- `src-tauri/target/`、`node_modules/`、`dist/`（均已 gitignore）
+- `src-tauri/target/`、`node_modules/`、`dist/`、`.pnpm-store/`（均已 gitignore）
+- 一次性 patch 脚本（`patch_*.py`）、scratch 笔记（`scratch/`）、临时截图（`artifacts/`）—— 历史 commit `22c64ef` 误把这些塞进了仓库，已删除该 commit，新提交务必保持工作目录干净
