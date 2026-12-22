@@ -4,6 +4,7 @@
 import { useMemo } from "react";
 import type { Market, RemoteSkill } from "../types";
 import { Icon } from "./Icon";
+import { isBuiltinMarket, marketTitleFor } from "./builtinMarkets";
 
 type Props = {
   t: (key: string) => string;
@@ -24,8 +25,6 @@ type Props = {
   onDeleteRequest: (market: Market) => void;
   onSyncIndex: (market: Market) => void;
   onChangeLayout: (market: Market, layout: "root" | "subdir") => void;
-  builtinIds: Set<string>;
-  builtinLabels: Record<string, string>;
   onClose: () => void;
 };
 
@@ -70,8 +69,6 @@ export default function MarketSourcesModal({
   onDeleteRequest,
   onSyncIndex,
   onChangeLayout,
-  builtinIds,
-  builtinLabels,
   onClose,
 }: Props) {
   const skillsByMarket = useMemo(() => {
@@ -144,9 +141,9 @@ export default function MarketSourcesModal({
         ) : (
           <div>
             {markets.map((market) => {
-              const isBuiltin = builtinIds.has(String(market.id));
+              const isBuiltin = isBuiltinMarket(market);
               const skillCount = skillsByMarket.get(market.id) ?? 0;
-              const title = builtinLabels[String(market.id)] ?? `${market.owner}/${market.name}`;
+              const title = marketTitleFor(market);
               const errors = marketErrors[market.id];
               const firstError = errors && errors.length > 0 ? errors[0] : null;
               return (

@@ -22,7 +22,7 @@ struct SyncProgress {
 
 fn default_templates() -> Vec<MarketTemplate> { vec![
     MarketTemplate {
-        id: "anthropic-skills".to_string(),
+        id: "anthropics-skills".to_string(),
         label: "Anthropic Skills".to_string(),
         description: "Built-in Anthropic market".to_string(),
         provider: "github".to_string(),
@@ -33,12 +33,12 @@ fn default_templates() -> Vec<MarketTemplate> { vec![
         root_skill: true,
     },
     MarketTemplate {
-        id: "superpowers-skills".to_string(),
+        id: "obra-superpowers".to_string(),
         label: "Superpowers Skills".to_string(),
         description: "Built-in Superpowers market".to_string(),
         provider: "github".to_string(),
-        owner: "superpowers".to_string(),
-        name: "skills".to_string(),
+        owner: "obra".to_string(),
+        name: "superpowers".to_string(),
         branch: "main".to_string(),
         kind: "standard".to_string(),
         root_skill: true,
@@ -49,29 +49,6 @@ fn default_templates() -> Vec<MarketTemplate> { vec![
         description: "Built-in Matt Pocock market".to_string(),
         provider: "github".to_string(),
         owner: "mattpocock".to_string(),
-        name: "skills".to_string(),
-        branch: "main".to_string(),
-        kind: "standard".to_string(),
-        root_skill: true,
-    },
-    MarketTemplate {
-        id: "andrej-karpathy-skill".to_string(),
-        label: "Andrej Karpathy Skill".to_string(),
-        description: "Built-in Andrej Karpathy market".to_string(),
-        provider: "github".to_string(),
-        owner: "karpathy".to_string(),
-        name: "skill".to_string(),
-        branch: "main".to_string(),
-        kind: "standard".to_string(),
-        // karpathy/skill has SKILL.md at the repo root → treat the whole repo as one skill.
-        root_skill: true,
-    },
-    MarketTemplate {
-        id: "khazix-skills".to_string(),
-        label: "Khazix Skills".to_string(),
-        description: "Built-in Khazix market".to_string(),
-        provider: "github".to_string(),
-        owner: "khazix".to_string(),
         name: "skills".to_string(),
         branch: "main".to_string(),
         kind: "standard".to_string(),
@@ -1068,4 +1045,30 @@ pub async fn get_remote_skill_detail(
         .get_remote_skill(remote_skill_id)?
         .ok_or_else(|| format!("remote skill {remote_skill_id} not found"))?;
     crate::ops::remote_skill_detail::build_remote_skill_detail(&skill)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_templates;
+
+    #[test]
+    fn default_templates_seed_only_three_valid_builtin_markets() {
+        let templates = default_templates();
+        assert_eq!(templates.len(), 3);
+        let keys: Vec<String> = templates.iter().map(|t| format!("{}/{}", t.owner, t.name)).collect();
+        assert!(keys.contains(&"anthropics/skills".to_string()));
+        assert!(keys.contains(&"obra/superpowers".to_string()));
+        assert!(keys.contains(&"mattpocock/skills".to_string()));
+        assert!(!keys.contains(&"superpowers/skills".to_string()));
+        assert!(!keys.contains(&"karpathy/skill".to_string()));
+        assert!(!keys.contains(&"khazix/skills".to_string()));
+    }
+
+    #[test]
+    fn superpowers_template_uses_correct_owner() {
+        let templates = default_templates();
+        let sp = templates.iter().find(|t| t.name == "superpowers").expect("obra/superpowers must exist");
+        assert_eq!(sp.owner, "obra");
+        assert_eq!(sp.id, "obra-superpowers");
+    }
 }

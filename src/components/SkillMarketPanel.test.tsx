@@ -620,6 +620,36 @@ describe("SkillMarketPanel", () => {
 
     expect(within(dialog).getAllByRole("button", { name: "Copy full hash" })).toHaveLength(2);
   });
+
+  it("does not render Delete button for builtin market in sidebar (issue #27 AC5)", async () => {
+    const builtinMarkets = [
+      { id: 100, provider: "github", owner: "anthropics", name: "skills", branch: "main", enabled: true, last_indexed_at: null, last_checked_at: null, last_commit_sha: null, created_at: "", updated_at: "" },
+      ...markets,
+    ];
+    vi.mocked(api.listMarkets).mockResolvedValue(builtinMarkets);
+
+    renderWithProviders(
+      <SkillMarketPanel
+        projects={[]}
+        projectPaths={{}}
+        tools={[]}
+        onRemoteInstallationsChanged={vi.fn()}
+        onSkillsChanged={vi.fn()}
+        onMarketsChanged={vi.fn()}
+        defaultProjectId={0}
+        t={makeT}
+        addToast={toast}
+      />,
+    );
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Manage Sources" }));
+
+    // Builtin market shows friendly name
+    expect(screen.getAllByText("Anthropic Skills").length).toBeGreaterThan(0);
+    // Only user markets have Delete Market buttons; builtin is protected
+    expect(screen.getAllByRole("button", { name: "Delete Market" })).toHaveLength(2);
+  });
 });
 
 
