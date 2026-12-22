@@ -40,7 +40,6 @@ pub(crate) fn market_cache_path_from(home: &Path) -> PathBuf {
     app_data_root_from(home).join("cache").join("markets")
 }
 
-#[allow(dead_code)] // Used by the market snapshot cache introduced in #31.
 pub(crate) fn market_cache_path() -> Result<PathBuf, String> {
     let home = dirs::home_dir().ok_or("Cannot find home directory")?;
     Ok(market_cache_path_from(&home))

@@ -430,6 +430,7 @@ impl Database {
                 description         TEXT,
                 remote_url          TEXT    NOT NULL,
                 ssot_path           TEXT    NOT NULL,
+                repo_path           TEXT    NOT NULL DEFAULT '',
                 remote_content_hash TEXT    NOT NULL DEFAULT '',
                 remote_core_hash    TEXT    NOT NULL DEFAULT '',
                 is_installed        INTEGER NOT NULL DEFAULT 0,
@@ -481,6 +482,22 @@ impl Database {
                 "ALTER TABLE markets ADD COLUMN layout TEXT NOT NULL DEFAULT 'subdir';",
             )
             .map_err(|e| format!("Failed to migrate markets layout: {}", e))?;
+        }
+
+        // remote_skills.repo_path: normalized repository-relative path of the
+        // skill directory (#31). The empty string means "the repository root is
+        // the skill", so existing rows keep a well-defined value after the
+        // migration and the column never has to be nullable.
+        let has_repo_path: bool = conn
+            .prepare("SELECT COUNT(*) FROM pragma_table_info('remote_skills') WHERE name = 'repo_path'")
+            .and_then(|mut stmt| stmt.query_row([], |row| row.get::<_, i64>(0)))
+            .map(|count| count > 0)
+            .unwrap_or(false);
+        if !has_repo_path {
+            conn.execute_batch(
+                "ALTER TABLE remote_skills ADD COLUMN repo_path TEXT NOT NULL DEFAULT '';",
+            )
+            .map_err(|e| format!("Failed to migrate remote_skills repo_path: {}", e))?;
         }
 
         // skills.source_market_id: tracks which remote market a skill was
@@ -1374,22 +1391,23 @@ impl Database {
     }
 
     #[allow(dead_code, clippy::too_many_arguments)] // Reserved for the remote-market sync pipeline; field-by-field inserts use `update_remote_skill_description`.
-    pub fn upsert_remote_skill(&self, market_id: i64, skill_name: &str, description: Option<&str>, remote_url: &str, ssot_path: &str, content_hash: &str, core_hash: &str, installed: bool, installed_at: Option<&str>) -> Result<i64, String> {
+    pub fn upsert_remote_skill(&self, market_id: i64, skill_name: &str, description: Option<&str>, remote_url: &str, ssot_path: &str, repo_path: &str, content_hash: &str, core_hash: &str, installed: bool, installed_at: Option<&str>) -> Result<i64, String> {
         let conn = self.conn.lock().map_err(|e| format!("Lock error: {}", e))?;
         let id = crate::hash::compute_id_hash(&format!("{}:{}", market_id, skill_name));
         conn.execute(
-            "INSERT INTO remote_skills (id, market_id, skill_name, description, remote_url, ssot_path, remote_content_hash, remote_core_hash, is_installed, installed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO remote_skills (id, market_id, skill_name, description, remote_url, ssot_path, repo_path, remote_content_hash, remote_core_hash, is_installed, installed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(market_id, skill_name) DO UPDATE SET
                 description=excluded.description,
                 remote_url=excluded.remote_url,
                 ssot_path=excluded.ssot_path,
+                repo_path=excluded.repo_path,
                 remote_content_hash=excluded.remote_content_hash,
                 remote_core_hash=excluded.remote_core_hash,
                 is_installed=excluded.is_installed,
                 installed_at=excluded.installed_at,
                 updated_at=datetime('now')",
-            params![id, market_id, skill_name, description, remote_url, ssot_path, content_hash, core_hash, installed as i64, installed_at],
+            params![id, market_id, skill_name, description, remote_url, ssot_path, repo_path, content_hash, core_hash, installed as i64, installed_at],
         )
         .map_err(|e| format!("Failed to upsert remote skill: {}", e))?;
         Ok(id)
@@ -1412,11 +1430,11 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| format!("Lock error: {}", e))?;
         let mut skills = Vec::new();
         if let Some(mid) = market_id {
-            let mut stmt = conn.prepare("SELECT id, market_id, skill_name, description, remote_url, ssot_path, remote_content_hash, remote_core_hash, is_installed, installed_at, created_at, updated_at FROM remote_skills WHERE market_id = ?1 ORDER BY skill_name").map_err(|e| format!("Prepare error: {}", e))?;
+            let mut stmt = conn.prepare("SELECT id, market_id, skill_name, description, remote_url, ssot_path, remote_content_hash, remote_core_hash, is_installed, installed_at, created_at, updated_at, repo_path FROM remote_skills WHERE market_id = ?1 ORDER BY skill_name").map_err(|e| format!("Prepare error: {}", e))?;
             let rows = stmt.query_map(params![mid], remote_skill_row).map_err(|e| format!("Query error: {}", e))?;
             skills.extend(rows.filter_map(|r| r.ok()));
         } else {
-            let mut stmt = conn.prepare("SELECT id, market_id, skill_name, description, remote_url, ssot_path, remote_content_hash, remote_core_hash, is_installed, installed_at, created_at, updated_at FROM remote_skills ORDER BY market_id, skill_name").map_err(|e| format!("Prepare error: {}", e))?;
+            let mut stmt = conn.prepare("SELECT id, market_id, skill_name, description, remote_url, ssot_path, remote_content_hash, remote_core_hash, is_installed, installed_at, created_at, updated_at, repo_path FROM remote_skills ORDER BY market_id, skill_name").map_err(|e| format!("Prepare error: {}", e))?;
             let rows = stmt.query_map([], remote_skill_row).map_err(|e| format!("Query error: {}", e))?;
             skills.extend(rows.filter_map(|r| r.ok()));
         }
@@ -1428,7 +1446,7 @@ impl Database {
     /// full-table scan on every call (the Detail Modal opens often).
     pub fn get_remote_skill(&self, remote_skill_id: i64) -> Result<Option<crate::models::RemoteSkill>, String> {
         let conn = self.conn.lock().map_err(|e| format!("Lock error: {}", e))?;
-        let mut stmt = conn.prepare("SELECT id, market_id, skill_name, description, remote_url, ssot_path, remote_content_hash, remote_core_hash, is_installed, installed_at, created_at, updated_at FROM remote_skills WHERE id = ?1").map_err(|e| format!("Prepare error: {}", e))?;
+        let mut stmt = conn.prepare("SELECT id, market_id, skill_name, description, remote_url, ssot_path, remote_content_hash, remote_core_hash, is_installed, installed_at, created_at, updated_at, repo_path FROM remote_skills WHERE id = ?1").map_err(|e| format!("Prepare error: {}", e))?;
         let mut rows = stmt.query_map(params![remote_skill_id], remote_skill_row).map_err(|e| format!("Query error: {}", e))?;
         match rows.next() {
             Some(row) => Ok(Some(row.map_err(|e| e.to_string())?)),
@@ -1871,5 +1889,6 @@ pub(crate) fn remote_skill_row(row: &rusqlite::Row) -> Result<crate::models::Rem
         installed_at: row.get(9)?,
         created_at: row.get(10)?,
         updated_at: row.get(11)?,
+        repo_path: row.get(12)?,
     })
 }

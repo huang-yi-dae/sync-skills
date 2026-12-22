@@ -4,6 +4,7 @@
 //! Core domain operations shared by multiple commands.
 //! These functions are pure logic over Database/LockManager — no Tauri types.
 
+pub mod market_snapshot;
 pub mod remote_skill_detail;
 
 use crate::db::Database;
