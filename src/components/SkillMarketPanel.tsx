@@ -11,6 +11,7 @@ import RemoteUpdatesModal from './RemoteUpdatesModal';
 import { useConfirm } from './ConfirmProvider';
 import { Icon } from "./Icon";
 import MarketSidebar from "./MarketSidebar";
+import { isBuiltinMarket, marketTitleFor } from "./builtinMarkets";
 import type {
   Market,
   Project,
@@ -32,13 +33,8 @@ type Props = {
   addToast: (type: "success" | "error" | "info", message: string) => void;
 };
 
-const BUILTIN_MARKET_IDS = new Set([
-  "anthropic-skills",
-  "superpowers-skills",
-  "mattpocock-skills",
-  "andrej-karpathy-skill",
-  "khazix-skills",
-]);
+// Builtin market identity is defined in builtinMarkets.ts (natural key
+// owner/name). Imported here to avoid duplicating the set across files.
 
 export default function SkillMarketPanel({
   projects,
@@ -125,7 +121,6 @@ export default function SkillMarketPanel({
     void showAddMarket;
     void remoteUpdateMode;
     void setRemoteUpdateMode;
-    void BUILTIN_MARKET_IDS;
     void handleAddMarketByUrl;
     void toggleMarket;
     void deleteMarket;
@@ -442,16 +437,10 @@ export default function SkillMarketPanel({
     });
   }
 
-  const BUILTIN_LABELS: Record<string, string> = {
-    "anthropic-skills": "Anthropic Skills",
-    "superpowers-skills": "Superpowers Skills",
-    "mattpocock-skills": "Matt Pocock Skills",
-    "andrej-karpathy-skill": "Andrej Karpathy Skill",
-    "khazix-skills": "Khazix Skills",
-  };
-
+  // marketTitle delegates to the shared builtinMarkets helper so the
+  // friendly-name logic lives in exactly one place.
   function marketTitle(m: Market): string {
-    return BUILTIN_LABELS[String(m.id)] ?? `${m.owner}/${m.name}`;
+    return marketTitleFor(m);
   }
 
   const updateKeys = useMemo(
@@ -689,7 +678,7 @@ export default function SkillMarketPanel({
                     <Icon name="power" size={14} />
                     {market.enabled ? t("sourceHeaderDisable") : t("sourceHeaderEnable")}
                   </button>
-                  {!BUILTIN_MARKET_IDS.has(String(market.id)) && (
+                  {!isBuiltinMarket(market) && (
                     <button className="btn btn-danger btn-small" onClick={() => requestDeleteMarket(market)} disabled={marketLoading}>
                       <Icon name="trash" size={14} />
                       {t("sourceHeaderDelete")}
@@ -811,8 +800,6 @@ export default function SkillMarketPanel({
           onDeleteRequest={requestDeleteMarket}
           onSyncIndex={syncMarketIndex}
           onChangeLayout={changeMarketLayout}
-          builtinIds={BUILTIN_MARKET_IDS}
-          builtinLabels={BUILTIN_LABELS}
           onClose={() => setShowSourcesModal(false)}
         />
       )}
