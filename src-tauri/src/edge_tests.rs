@@ -1010,6 +1010,7 @@ fn db_update_remote_skill_description_only_touches_description() {
             None,
             "https://example/r/tree/main/demo",
             "/ssot/demo",
+            "demo",
             "hash-x",
             "core-x",
             false,
@@ -1130,4 +1131,242 @@ fn db_list_skills_with_status_surfaces_source_market_id() {
     let manual = views.iter().find(|s| s.skill.name == "manual").unwrap();
     assert_eq!(from_market.skill.source_market_id, Some(market.id));
     assert_eq!(manual.skill.source_market_id, None);
+}
+
+// ==================== remote_skills.repo_path (#31) ====================
+
+#[test]
+fn db_remote_skill_repo_path_round_trips_root_and_nested() {
+    let db = Database::new_in_memory().unwrap();
+    let market = db
+        .upsert_market("github", "owner", "repo", "main", "https://example/r", "subdir")
+        .unwrap();
+
+    // Root skill — the repository itself — is stored as the empty path.
+    db.upsert_remote_skill(
+        market.id,
+        "root-skill",
+        None,
+        "https://example/r",
+        "/ssot/root-skill",
+        "",
+        "h-root",
+        "c-root",
+        false,
+        None,
+    )
+    .unwrap();
+    // Nested skill: a normalized repository-relative path.
+    db.upsert_remote_skill(
+        market.id,
+        "nested-skill",
+        None,
+        "https://example/r/tree/main/skills/demo",
+        "/ssot/nested-skill",
+        "skills/demo",
+        "h-nested",
+        "c-nested",
+        false,
+        None,
+    )
+    .unwrap();
+
+    let rows = db.list_remote_skills(Some(market.id)).unwrap();
+    let root = rows.iter().find(|r| r.skill_name == "root-skill").unwrap();
+    let nested = rows.iter().find(|r| r.skill_name == "nested-skill").unwrap();
+
+    assert_eq!(
+        root.repo_path, "",
+        "the repository root must round-trip as the empty path"
+    );
+    assert!(root.repo_path.is_empty());
+    assert_eq!(nested.repo_path, "skills/demo");
+
+    // Single-row lookups read the same column.
+    let by_id = db.get_remote_skill(nested.id).unwrap().unwrap();
+    assert_eq!(by_id.repo_path, "skills/demo");
+
+    // Re-upserting stores the caller's normalized value verbatim.
+    let normalized = crate::ops::market_snapshot::normalize_repo_path("/other/nested/").unwrap();
+    db.upsert_remote_skill(
+        market.id,
+        "nested-skill",
+        None,
+        "https://example/r",
+        "/ssot/nested-skill",
+        &normalized,
+        "h2",
+        "c2",
+        false,
+        None,
+    )
+    .unwrap();
+    let updated = db.get_remote_skill(nested.id).unwrap().unwrap();
+    assert_eq!(updated.repo_path, "other/nested");
+}
+
+#[test]
+fn db_remote_skill_without_repo_path_reads_as_root() {
+    let db = Database::new_in_memory().unwrap();
+    let market = db
+        .upsert_market("github", "owner", "repo", "main", "https://example/r", "root")
+        .unwrap();
+    {
+        // A writer that predates #31 does not know the column at all; the
+        // NOT NULL DEFAULT '' migration must make it read back as the root path.
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO remote_skills (id, market_id, skill_name, remote_url, ssot_path)
+             VALUES (1, ?1, 'legacy', 'https://example/r', '/ssot/legacy')",
+            rusqlite::params![market.id],
+        )
+        .unwrap();
+    }
+
+    let rows = db.list_remote_skills(Some(market.id)).unwrap();
+    let legacy = rows.iter().find(|r| r.skill_name == "legacy").unwrap();
+    assert_eq!(
+        legacy.repo_path, "",
+        "rows written before the migration must read as the root path"
+    );
+}
+
+// ==================== snapshot-backed root market index (#31) ====================
+
+const ROOT_MARKET_SHA: &str = "9f2c1b8d4e6a7c3b5d0e1f2a3b4c5d6e7f8091a2";
+
+struct StaticSnapshotNetwork {
+    sha: String,
+    archive: Result<Vec<u8>, String>,
+}
+
+impl crate::ops::market_snapshot::MarketNetwork for StaticSnapshotNetwork {
+    fn resolve_commit_sha(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _branch: &str,
+    ) -> Result<String, String> {
+        Ok(self.sha.clone())
+    }
+
+    fn download_archive(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _commit_sha: &str,
+    ) -> Result<Vec<u8>, String> {
+        self.archive.clone()
+    }
+}
+
+fn test_market(owner: &str, name: &str, layout: &str) -> crate::models::Market {
+    crate::models::Market {
+        id: 1,
+        provider: "github".to_string(),
+        owner: owner.to_string(),
+        name: name.to_string(),
+        branch: "main".to_string(),
+        enabled: true,
+        last_indexed_at: None,
+        last_checked_at: None,
+        last_commit_sha: None,
+        layout: layout.to_string(),
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        updated_at: "2026-01-01T00:00:00Z".to_string(),
+    }
+}
+
+fn repository_zip(entries: &[(&str, &str)]) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, body) in entries {
+        writer
+            .start_file(*name, zip::write::SimpleFileOptions::default())
+            .expect("zip entry");
+        writer.write_all(body.as_bytes()).expect("zip write");
+    }
+    writer.finish().expect("zip finish").into_inner()
+}
+
+#[test]
+fn market_root_market_indexes_name_and_description_from_verified_snapshot() {
+    let cache = tempdir().unwrap();
+    let storage = crate::ops::market_snapshot::FixedSnapshotStorage::new(cache.path());
+    let archive = repository_zip(&[
+        (
+            "skill-abc/SKILL.md",
+            "---\nname: demo-skill\ndescription: A demo skill for testing\n---\n\n# Demo\n",
+        ),
+        ("skill-abc/assets/note.md", "aux"),
+    ]);
+    let network = StaticSnapshotNetwork {
+        sha: ROOT_MARKET_SHA.to_string(),
+        archive: Ok(archive),
+    };
+    let market = test_market("karpathy", "skill", "root");
+
+    let probes =
+        crate::commands::market::index_root_market_from_snapshot(&market, &network, &storage)
+            .unwrap();
+
+    assert_eq!(probes.len(), 1, "a root market indexes exactly one skill");
+    assert_eq!(probes[0].skill_name, "demo-skill");
+    assert_eq!(
+        probes[0].description.as_deref(),
+        Some("A demo skill for testing")
+    );
+    assert_eq!(
+        probes[0].repo_path, "",
+        "a root market must record the empty repository-relative path"
+    );
+    assert!(!probes[0].remote_content_hash.is_empty());
+
+    // The complete commit snapshot is stored per market + commit SHA.
+    let snapshot = cache
+        .path()
+        .join("karpathy--skill")
+        .join(ROOT_MARKET_SHA);
+    assert!(snapshot.join("SKILL.md").is_file());
+    assert!(
+        snapshot.join("assets").join("note.md").is_file(),
+        "the snapshot must hold the whole repository, not just SKILL.md"
+    );
+}
+
+#[test]
+fn market_root_market_index_rejects_unverified_snapshot() {
+    let cache = tempdir().unwrap();
+    let storage = crate::ops::market_snapshot::FixedSnapshotStorage::new(cache.path());
+    let market = test_market("karpathy", "skill", "root");
+
+    // Download failure: no snapshot, no index rows.
+    let failing = StaticSnapshotNetwork {
+        sha: ROOT_MARKET_SHA.to_string(),
+        archive: Err("HTTP 404 (not found or private)".to_string()),
+    };
+    let errors =
+        crate::commands::market::index_root_market_from_snapshot(&market, &failing, &storage)
+            .unwrap_err();
+    assert!(errors.iter().any(|e| e.contains("404")), "{errors:?}");
+    assert!(!cache
+        .path()
+        .join("karpathy--skill")
+        .join(ROOT_MARKET_SHA)
+        .exists());
+
+    // Archive without a root SKILL.md: validated away, so still no snapshot.
+    let invalid = StaticSnapshotNetwork {
+        sha: ROOT_MARKET_SHA.to_string(),
+        archive: Ok(repository_zip(&[("skill-abc/README.md", "no skill")])),
+    };
+    let errors =
+        crate::commands::market::index_root_market_from_snapshot(&market, &invalid, &storage)
+            .unwrap_err();
+    assert!(errors.iter().any(|e| e.contains("SKILL.md")), "{errors:?}");
+    assert!(!cache
+        .path()
+        .join("karpathy--skill")
+        .join(ROOT_MARKET_SHA)
+        .exists());
 }

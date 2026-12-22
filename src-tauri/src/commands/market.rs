@@ -5,6 +5,10 @@ use crate::db::Database;
 use crate::DbState;
 
 use crate::models::{Market, MarketCommitUpdate, MarketSyncResult, MarketTemplate, RemoteInstallation, RemoteSkill, RemoteSkillUpdate, SyncResult};
+use crate::ops::market_snapshot::{
+    self, market_key_for, AppPathSnapshotStorage, GitHubArchiveNetwork, MarketNetwork,
+    SnapshotRequest, SnapshotStorage,
+};
 use crate::settings::Settings;
 use crate::sync::{copy_directory, replace_directory, ssot_path, symlink_or_copy};
 use rusqlite::params;
@@ -128,7 +132,7 @@ fn github_http_client() -> Result<reqwest::Client, String> {
     builder.build().map_err(|e| e.to_string())
 }
 
-fn http_proxy_from_settings(settings: &Settings) -> Option<reqwest::Proxy> {
+pub(crate) fn http_proxy_from_settings(settings: &Settings) -> Option<reqwest::Proxy> {
     #[cfg(windows)]
     if settings.use_system_proxy {
         return crate::commands::updater::http_system_proxy();
@@ -187,19 +191,23 @@ fn write_skill_directory(ssot_dir: &Path, bytes: Vec<u8>) -> Result<(), String> 
 }
 
 /// Result of probing a single skill entry inside a remote market.
-#[allow(dead_code)] // `skill_md_repo_path` is reserved for future mirror-mode cloning.
-struct RemoteSkillProbe {
-    skill_name: String,
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteSkillProbe {
+    pub(crate) skill_name: String,
     /// Human-facing remote URL (e.g. GitHub web URL).
-    remote_url: String,
-    /// Path of the skill's SKILL.md inside the repo (e.g. "/" or "/foo").
-    /// Empty when the repo itself is the skill.
-    skill_md_repo_path: String,
+    pub(crate) remote_url: String,
+    /// Normalized repository-relative directory of the skill inside the repo
+    /// (empty when the repository root itself is the skill). Persisted to
+    /// `remote_skills.repo_path` (#31).
+    pub(crate) repo_path: String,
+    /// Path of the skill's SKILL.md inside the repo (e.g. "/SKILL.md").
+    #[allow(dead_code)] // Reserved for nested-skill installation (#33).
+    pub(crate) skill_md_repo_path: String,
     /// SSOT path on disk where this skill will live.
-    ssot_path: String,
-    remote_content_hash: String,
-    remote_core_hash: String,
-    description: Option<String>,
+    pub(crate) ssot_path: String,
+    pub(crate) remote_content_hash: String,
+    pub(crate) remote_core_hash: String,
+    pub(crate) description: Option<String>,
 }
 
 async fn probe_github_skill_md(
@@ -267,6 +275,7 @@ async fn discover_github_skills(market: &Market) -> Result<Vec<RemoteSkillProbe>
                 Ok((content_hash, core_hash, description)) => probes.push(RemoteSkillProbe {
                     skill_name,
                     remote_url,
+                    repo_path: String::new(),
                     skill_md_repo_path: "/SKILL.md".to_string(),
                     ssot_path: ssot.to_string_lossy().to_string(),
                     remote_content_hash: content_hash,
@@ -300,6 +309,7 @@ async fn discover_github_skills(market: &Market) -> Result<Vec<RemoteSkillProbe>
                 let subpath = format!("/{}", skill_name);
                 match probe_github_skill_md(&owner, &repo, &branch, &skill_name, &subpath).await {
                     Ok((content_hash, core_hash, description)) => probes.push(RemoteSkillProbe {
+                        repo_path: market_snapshot::normalize_repo_path(&skill_name).unwrap_or_default(),
                         skill_name,
                         remote_url,
                         skill_md_repo_path: format!("{}/SKILL.md", subpath),
@@ -321,17 +331,130 @@ async fn discover_github_skills(market: &Market) -> Result<Vec<RemoteSkillProbe>
     }
 }
 
+/// Build the index entry for a root-layout market from an already-verified
+/// snapshot directory (#31).
+///
+/// Pure filesystem + hashing: no network, no DB, so it can be driven from a
+/// `tempfile::TempDir` in tests.
+pub(crate) fn build_root_skill_probe(
+    market: &Market,
+    snapshot_root: &Path,
+) -> Result<RemoteSkillProbe, String> {
+    let skill_md = snapshot_root.join("SKILL.md");
+    let bytes = fs::read(&skill_md)
+        .map_err(|e| format!("cannot read the snapshot SKILL.md: {}", e))?;
+    let content = String::from_utf8_lossy(&bytes).to_string();
+
+    let (parsed_name, description) =
+        crate::scanner::parse_front_matter(&content, snapshot_root)
+            .unwrap_or_else(|_| (market.name.clone(), None));
+    let skill_name = if parsed_name.trim().is_empty() {
+        market.name.clone()
+    } else {
+        parsed_name
+    };
+
+    // Content hash stays "SKILL.md only", matching what
+    // `download_remote_skill_to_ssot` writes into SSOT today, so switching the
+    // index to the snapshot does not make every root market look out of date.
+    // Whole-tree hashing arrives with nested installs (#33).
+    let hash_dir = tempfile::tempdir()
+        .map_err(|e| format!("cannot create a hashing scratch dir: {}", e))?;
+    fs::copy(&skill_md, hash_dir.path().join("SKILL.md"))
+        .map_err(|e| format!("cannot stage SKILL.md for hashing: {}", e))?;
+    let content_hash = crate::hash::compute_content_hash(hash_dir.path()).unwrap_or_default();
+    let core_hash = crate::hash::compute_core_hash(&skill_md).unwrap_or_default();
+
+    let ssot = ssot_path(&skill_name, 0)?;
+
+    Ok(RemoteSkillProbe {
+        skill_name,
+        remote_url: format!(
+            "https://github.com/{}/{}/tree/{}",
+            market.owner, market.name, market.branch
+        ),
+        // A root-skill repository indexes as the empty repository-relative path.
+        repo_path: String::new(),
+        skill_md_repo_path: "/SKILL.md".to_string(),
+        ssot_path: ssot.to_string_lossy().to_string(),
+        remote_content_hash: content_hash,
+        remote_core_hash: core_hash,
+        description,
+    })
+}
+
+/// Index a root-layout market from a complete, verified repository snapshot.
+///
+/// The snapshot pipeline owns download/extract/validate; this adapter only maps
+/// its result onto the market index. Any failure (network, archive, validation)
+/// surfaces as an error list and leaves the previous index untouched.
+pub(crate) fn index_root_market_from_snapshot(
+    market: &Market,
+    network: &dyn MarketNetwork,
+    storage: &dyn SnapshotStorage,
+) -> Result<Vec<RemoteSkillProbe>, Vec<String>> {
+    let market_key =
+        market_key_for(&market.owner, &market.name).map_err(|e| vec![e])?;
+    let request = SnapshotRequest {
+        owner: &market.owner,
+        repo: &market.name,
+        branch: &market.branch,
+        market_key: &market_key,
+    };
+    let snapshot =
+        market_snapshot::materialize(network, storage, &request).map_err(|e| vec![format!("snapshot: {}", e)])?;
+    log::info!(
+        "market snapshot ready: {}/{}@{} -> {} ({} files, cache key {})",
+        market.owner,
+        market.name,
+        snapshot.commit_sha,
+        snapshot.root.display(),
+        snapshot.file_count,
+        snapshot.market_key
+    );
+    let probe = build_root_skill_probe(market, &snapshot.root)
+        .map_err(|e| vec![format!("{}: {}", market.name, e)])?;
+    Ok(vec![probe])
+}
+
 async fn scan_github_market(db: &Database, market: &Market) -> Result<MarketSyncResult, String> {
-    let probes = match discover_github_skills(market).await {
-        Ok(p) => p,
-        Err(errs) => {
-            return Ok(MarketSyncResult {
-                market_id: market.id,
-                skills_found: 0,
-                skills_new: 0,
-                skills_updated: 0,
-                errors: errs,
-            });
+    // Root-layout markets (the whole repository is one skill) are indexed from a
+    // complete, verified commit snapshot instead of a single SKILL.md fetch, so
+    // the index only ever reflects a download that fully succeeded (#31).
+    let probes = if market.layout == "root" {
+        let market_owned = market.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let network = GitHubArchiveNetwork::from_settings()
+                .map_err(|e| vec![format!("snapshot network: {}", e)])?;
+            index_root_market_from_snapshot(&market_owned, &network, &AppPathSnapshotStorage)
+        })
+        .await
+        .map_err(|e| format!("snapshot task failed: {}", e))?;
+
+        match outcome {
+            Ok(probes) => probes,
+            Err(errs) => {
+                return Ok(MarketSyncResult {
+                    market_id: market.id,
+                    skills_found: 0,
+                    skills_new: 0,
+                    skills_updated: 0,
+                    errors: errs,
+                });
+            }
+        }
+    } else {
+        match discover_github_skills(market).await {
+            Ok(p) => p,
+            Err(errs) => {
+                return Ok(MarketSyncResult {
+                    market_id: market.id,
+                    skills_found: 0,
+                    skills_new: 0,
+                    skills_updated: 0,
+                    errors: errs,
+                });
+            }
         }
     };
 
@@ -357,16 +480,16 @@ async fn scan_github_market(db: &Database, market: &Market) -> Result<MarketSync
                     skills_updated += 1;
                 }
                 conn.execute(
-                    "UPDATE remote_skills SET remote_url = ?1, ssot_path = ?2, remote_content_hash = ?3, remote_core_hash = ?4, description = ?5, updated_at = datetime('now') WHERE id = ?6",
-                    params![probe.remote_url, probe.ssot_path, probe.remote_content_hash, probe.remote_core_hash, probe.description, id],
+                    "UPDATE remote_skills SET remote_url = ?1, ssot_path = ?2, remote_content_hash = ?3, remote_core_hash = ?4, description = ?5, repo_path = ?6, updated_at = datetime('now') WHERE id = ?7",
+                    params![probe.remote_url, probe.ssot_path, probe.remote_content_hash, probe.remote_core_hash, probe.description, probe.repo_path, id],
                 ).map_err(|e| format!("Failed to update remote skill: {}", e))?;
             }
             None => {
                 skills_new += 1;
                 let id = crate::hash::compute_id_hash(&format!("{}:{}", market.id, probe.skill_name));
                 conn.execute(
-                    "INSERT INTO remote_skills (id, market_id, skill_name, description, remote_url, ssot_path, remote_content_hash, remote_core_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    params![id, market.id, probe.skill_name, probe.description, probe.remote_url, probe.ssot_path, probe.remote_content_hash, probe.remote_core_hash],
+                    "INSERT INTO remote_skills (id, market_id, skill_name, description, remote_url, ssot_path, repo_path, remote_content_hash, remote_core_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![id, market.id, probe.skill_name, probe.description, probe.remote_url, probe.ssot_path, probe.repo_path, probe.remote_content_hash, probe.remote_core_hash],
                 ).map_err(|e| format!("Failed to insert remote skill: {}", e))?;
             }
         }

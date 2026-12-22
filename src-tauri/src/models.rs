@@ -200,6 +200,11 @@ pub struct RemoteSkill {
     pub description: Option<String>,
     pub remote_url: String,
     pub ssot_path: String,
+    /// Normalized repository-relative path of the skill directory inside its
+    /// source repository. Empty string means "the repository root is the
+    /// skill". Written by the repository snapshot indexer (#31).
+    #[serde(default)]
+    pub repo_path: String,
     pub remote_content_hash: String,
     pub remote_core_hash: String,
     pub is_installed: bool,

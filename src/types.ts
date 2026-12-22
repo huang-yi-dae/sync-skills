@@ -260,6 +260,12 @@ export interface RemoteSkill {
   description: string | null;
   remote_url: string;
   ssot_path: string;
+  /**
+   * Normalized repository-relative path of the skill directory inside its
+   * source repository. The empty string means "the repository root is the
+   * skill". Written by the snapshot indexer (#31); older payloads omit it.
+   */
+  repo_path?: string;
   remote_content_hash: string;
   remote_core_hash: string;
   is_installed: boolean;
