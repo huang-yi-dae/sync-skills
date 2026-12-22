@@ -152,6 +152,44 @@ describe("MarketSourcesModal — scroll layout (issue #37)", () => {
   });
 });
 
+/** Text of one whole `@media (...) { ... }` block (brace balanced). */
+function mediaBlock(query: string): string {
+  const start = appCss.indexOf(query);
+  expect(start, `missing media query ${query}`).toBeGreaterThanOrEqual(0);
+  let depth = 0;
+  for (let i = appCss.indexOf("{", start); i < appCss.length; i += 1) {
+    if (appCss[i] === "{") depth += 1;
+    else if (appCss[i] === "}") {
+      depth -= 1;
+      if (depth === 0) return appCss.slice(start, i + 1).replace(/\s+/g, " ");
+    }
+  }
+  throw new Error(`unbalanced media query ${query}`);
+}
+
+/** CSS text with every `@media (...) { ... }` block removed. */
+function stripMediaBlocks(css: string): string {
+  let out = css;
+  for (;;) {
+    const start = out.indexOf("@media");
+    if (start < 0) return out;
+    let depth = 0;
+    let end = -1;
+    for (let i = out.indexOf("{", start); i < out.length; i += 1) {
+      if (out[i] === "{") depth += 1;
+      else if (out[i] === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          end = i + 1;
+          break;
+        }
+      }
+    }
+    if (end < 0) return out;
+    out = out.slice(0, start) + out.slice(end);
+  }
+}
+
 describe("MarketSourcesModal — CSS layout contract (issue #37)", () => {
   it("bounds the dialog by the viewport and drops the fixed min-width", () => {
     const body = cssRuleBody(".market-sources-modal");
@@ -178,9 +216,38 @@ describe("MarketSourcesModal — CSS layout contract (issue #37)", () => {
     }
   });
 
-  it("adapts rows and chrome at narrow widths and low heights", () => {
-    expect(cssRuleBody(".market-sources-modal .source-row")).toContain("flex-wrap: wrap");
-    expect(appCss).toMatch(/@media \(max-width: 640px\) \{[\s\S]*?\.market-sources-modal/);
-    expect(appCss).toMatch(/@media \(max-height: 520px\) \{[\s\S]*?\.market-sources-modal/);
+  it("keeps the single-line row layout at full width and stacks only when narrow", () => {
+    // Regression guard: an unconditional flex-wrap (plus a 240px info basis and
+    // content-sized actions) made every row stack even on a full-size desktop.
+    expect(stripMediaBlocks(appCss)).not.toMatch(/\.market-sources-modal \.source-row \{[^}]*flex-wrap/);
+    const narrow = mediaBlock("@media (max-width: 640px)");
+    expect(narrow).toContain(".market-sources-modal .source-row { flex-wrap: wrap; }");
+  });
+
+  it("reserves a focus-ring gutter inside the scroll list", () => {
+    // Global focus rings are 2px outline + 2px offset; without padding the
+    // scroll box clips them on the left / top / bottom edges.
+    const body = cssRuleBody(".market-sources-modal .market-sources-list");
+    expect(body).toContain("padding: 4px 6px 4px 4px");
+  });
+
+  it("lets an unbroken source name shrink and break instead of overflowing", () => {
+    expect(cssRuleBody(".market-sources-modal .source-info")).toContain("min-width: 0");
+    expect(cssRuleBody(".market-sources-modal .source-name")).toContain("min-width: 0");
+    const nameSpan = cssRuleBody(".market-sources-modal .source-name > span");
+    expect(nameSpan).toContain("min-width: 0");
+    expect(nameSpan).toContain("overflow-wrap: anywhere");
+  });
+
+  it("falls back to scrolling the whole dialog when the pinned chrome cannot fit", () => {
+    const short = mediaBlock("@media (max-height: 220px)");
+    expect(short).toContain(".market-sources-modal { overflow-y: auto; }");
+    expect(short).toContain("flex: 0 0 auto");
+    expect(short).toContain("overflow-y: visible");
+  });
+
+  it("adapts chrome at narrow widths and low heights", () => {
+    expect(mediaBlock("@media (max-width: 640px)")).toContain(".market-sources-modal { padding: 18px; }");
+    expect(mediaBlock("@media (max-height: 520px)")).toContain(".market-sources-modal { padding: 16px; }");
   });
 });

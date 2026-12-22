@@ -2983,14 +2983,17 @@ body::before {
 
 .market-sources-modal .market-sources-form-hint { margin-top: 8px; }
 
-/* The only vertical scroll container inside the dialog. */
+/* The only vertical scroll container inside the dialog. The 4px left/top/bottom
+   padding is the gutter for the global 2px focus outline + 2px offset, which
+   would otherwise be clipped by the scroll box; the 6px right padding keeps
+   room for the scrollbar. */
 .market-sources-modal .market-sources-list {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
   overscroll-behavior: contain;
-  padding-right: 6px;
+  padding: 4px 6px 4px 4px;
 }
 
 .market-sources-modal .market-sources-list:focus-visible {
@@ -2999,13 +3002,16 @@ body::before {
   border-radius: var(--radius-sm);
 }
 
-/* Source rows wrap at narrow widths: info first, actions underneath. */
-.market-sources-modal .source-row {
-  flex-wrap: wrap;
-}
-
-.market-sources-modal .source-info { flex: 1 1 240px; }
+/* Source rows keep the single-line layout (info left, actions right) at the
+   dialog's full width, and only stack once the window is narrow — see the
+   640px media query below. */
+.market-sources-modal .source-info { flex: 1 1 240px; min-width: 0; }
 .market-sources-modal .source-meta { overflow-wrap: anywhere; }
+
+/* A long unbroken owner/repo name must shrink and break instead of pushing the
+   row past the list's clipped edge. */
+.market-sources-modal .source-name { min-width: 0; }
+.market-sources-modal .source-name > span { min-width: 0; overflow-wrap: anywhere; }
 
 .market-sources-modal .source-actions {
   display: flex;
@@ -3017,10 +3023,13 @@ body::before {
   padding-top: 2px;
 }
 
-/* Narrow windows: the URL field takes its own row and buttons share it. */
+/* Narrow windows: the URL field takes its own row, source info and actions
+   stack vertically, and the buttons share a row. */
 @media (max-width: 640px) {
   .market-sources-modal { padding: 18px; }
   .market-sources-modal .market-sources-url-input { flex: 1 1 100%; }
+  .market-sources-modal .source-row { flex-wrap: wrap; }
+  .market-sources-modal .source-info { flex: 1 1 100%; }
   .market-sources-modal .source-actions > .btn,
   .market-sources-modal .source-actions > .sort-select { flex: 1 1 auto; }
 }
@@ -3030,4 +3039,13 @@ body::before {
   .market-sources-modal { padding: 16px; }
   .market-sources-modal .market-sources-header { margin-bottom: 10px; }
   .market-sources-modal .market-sources-form { margin-bottom: 8px; }
+}
+
+/* Extremely short windows (below ~220px): the pinned header + form alone no
+   longer fit the viewport, and the dialog's overflow:hidden would clip them.
+   Fall back to scrolling the whole dialog so nothing is lost; above this
+   breakpoint the source list stays the only scroll area. */
+@media (max-height: 220px) {
+  .market-sources-modal { overflow-y: auto; }
+  .market-sources-modal .market-sources-list { flex: 0 0 auto; overflow-y: visible; }
 }
