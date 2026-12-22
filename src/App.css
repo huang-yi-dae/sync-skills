@@ -2930,3 +2930,122 @@ body::before {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+
+/* ==================== 市场源管理弹窗（Issue #37） ==================== */
+/* The dialog is bounded by the viewport: the title row, the close button and
+   the add-source form sit outside the scroll area, and the source list is the
+   only vertical scroll container. There is no fixed min-width, so narrow
+   windows and browser zoom adapt instead of pushing content off-screen. */
+
+.market-sources-modal {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  width: min(640px, calc(100vw - 32px));
+  max-width: 640px;
+  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
+  overflow: hidden;
+}
+
+.market-sources-modal .market-sources-header {
+  display: flex;
+  flex: 0 0 auto;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.market-sources-modal .market-sources-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.market-sources-modal .market-sources-form {
+  flex: 0 0 auto;
+  margin-bottom: 12px;
+}
+
+.market-sources-modal .market-sources-form-row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.market-sources-modal .market-sources-url-input {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.market-sources-modal .market-sources-form-hint { margin-top: 8px; }
+
+/* The only vertical scroll container inside the dialog. The 4px left/top/bottom
+   padding is the gutter for the global 2px focus outline + 2px offset, which
+   would otherwise be clipped by the scroll box; the 6px right padding keeps
+   room for the scrollbar. */
+.market-sources-modal .market-sources-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding: 4px 6px 4px 4px;
+}
+
+.market-sources-modal .market-sources-list:focus-visible {
+  outline: 2px solid var(--teal);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+/* Source rows keep the single-line layout (info left, actions right) at the
+   dialog's full width, and only stack once the window is narrow — see the
+   640px media query below. */
+.market-sources-modal .source-info { flex: 1 1 240px; min-width: 0; }
+.market-sources-modal .source-meta { overflow-wrap: anywhere; }
+
+/* A long unbroken owner/repo name must shrink and break instead of pushing the
+   row past the list's clipped edge. */
+.market-sources-modal .source-name { min-width: 0; }
+.market-sources-modal .source-name > span { min-width: 0; overflow-wrap: anywhere; }
+
+.market-sources-modal .source-actions {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+/* Narrow windows: the URL field takes its own row, source info and actions
+   stack vertically, and the buttons share a row. */
+@media (max-width: 640px) {
+  .market-sources-modal { padding: 18px; }
+  .market-sources-modal .market-sources-url-input { flex: 1 1 100%; }
+  .market-sources-modal .source-row { flex-wrap: wrap; }
+  .market-sources-modal .source-info { flex: 1 1 100%; }
+  .market-sources-modal .source-actions > .btn,
+  .market-sources-modal .source-actions > .sort-select { flex: 1 1 auto; }
+}
+
+/* Low windows: trim the fixed chrome so the list keeps usable height. */
+@media (max-height: 520px) {
+  .market-sources-modal { padding: 16px; }
+  .market-sources-modal .market-sources-header { margin-bottom: 10px; }
+  .market-sources-modal .market-sources-form { margin-bottom: 8px; }
+}
+
+/* Extremely short windows (below ~220px): the pinned header + form alone no
+   longer fit the viewport, and the dialog's overflow:hidden would clip them.
+   Fall back to scrolling the whole dialog so nothing is lost; above this
+   breakpoint the source list stays the only scroll area. */
+@media (max-height: 220px) {
+  .market-sources-modal { overflow-y: auto; }
+  .market-sources-modal .market-sources-list { flex: 0 0 auto; overflow-y: visible; }
+}

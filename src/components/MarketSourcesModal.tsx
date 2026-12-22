@@ -51,6 +51,15 @@ const LAYOUT_OPTIONS: LayoutOption[] = [
   { value: "root", label: "layoutRoot" },
 ];
 
+/**
+ * Market source manager dialog.
+ *
+ * Layout contract (see App.css `.market-sources-modal`): the dialog is a
+ * column flex box bounded by the viewport height. The title row, the close
+ * button and the add-source form are fixed panels outside the scroll area;
+ * `.market-sources-list` is the single vertical scroll container, so the last
+ * source row and all of its actions stay reachable at any window size.
+ */
 export default function MarketSourcesModal({
   t,
   markets,
@@ -84,22 +93,26 @@ export default function MarketSourcesModal({
 
   return (
     <div className="modal-overlay" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="modal modal-wide" role="dialog" aria-modal="true" aria-label={t("marketSourcesTitle")}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
-          <h3 style={{ margin: 0 }}>{t("marketSourcesTitle")}</h3>
+      <div
+        className="modal modal-wide market-sources-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t("marketSourcesTitle")}
+      >
+        <div className="market-sources-header">
+          <h3 className="market-sources-title">{t("marketSourcesTitle")}</h3>
           <button className="btn btn-small btn-ghost" onClick={onClose} aria-label={t("close")}>
             <Icon name="x" size={14} />
           </button>
         </div>
 
-        <div style={{ marginBottom: 16 }}>
-          <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+        <div className="market-sources-form">
+          <div className="market-sources-form-row">
             <input
-              className="search-input"
+              className="search-input market-sources-url-input"
               value={marketUrl}
               onChange={(e) => setMarketUrl(e.target.value)}
               placeholder={t("addMarketUrlPlaceholder")}
-              style={{ flex: "1 1 220px" }}
             />
             <select
               className="sort-select"
@@ -131,26 +144,31 @@ export default function MarketSourcesModal({
             </button>
           </div>
           {showAdd && (
-            <div className="market-card-meta" style={{ marginTop: 8 }}>
+            <div className="market-card-meta market-sources-form-hint">
               {t("addMarketUrlHint")}
             </div>
           )}
         </div>
 
-        {markets.length === 0 ? (
-          <div className="empty-state">
-            <p>{t("marketEmpty")}</p>
-          </div>
-        ) : (
-          <div>
-            {markets.map((market) => {
+        <div
+          className="market-sources-list"
+          role="region"
+          aria-label={t("marketSourcesList")}
+          tabIndex={0}
+        >
+          {markets.length === 0 ? (
+            <div className="empty-state">
+              <p>{t("marketEmpty")}</p>
+            </div>
+          ) : (
+            markets.map((market) => {
               const isBuiltin = builtinIds.has(String(market.id));
               const skillCount = skillsByMarket.get(market.id) ?? 0;
               const title = builtinLabels[String(market.id)] ?? `${market.owner}/${market.name}`;
               const errors = marketErrors[market.id];
               const firstError = errors && errors.length > 0 ? errors[0] : null;
               return (
-                <div key={market.id} className="source-row">
+                <div key={market.id} className="source-row" data-market-id={market.id}>
                   <div className="source-info">
                     <div className="source-name">
                       <span>{title}</span>
@@ -166,7 +184,7 @@ export default function MarketSourcesModal({
                       </div>
                     )}
                   </div>
-                  <div className="source-actions" style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                  <div className="source-actions">
                     <select
                       className="sort-select"
                       value={market.layout === "root" ? "root" : "subdir"}
@@ -192,9 +210,9 @@ export default function MarketSourcesModal({
                   </div>
                 </div>
               );
-            })}
-          </div>
-        )}
+            })
+          )}
+        </div>
       </div>
     </div>
   );
