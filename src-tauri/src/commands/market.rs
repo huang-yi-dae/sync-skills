@@ -5,6 +5,7 @@ use crate::db::Database;
 use crate::DbState;
 
 use crate::models::{Market, MarketCommitUpdate, MarketSyncResult, MarketTemplate, RemoteInstallation, RemoteSkill, RemoteSkillUpdate, SyncResult};
+use crate::ops::market_discovery;
 use crate::ops::market_snapshot::{
     self, market_key_for, AppPathSnapshotStorage, GitHubArchiveNetwork, MarketNetwork,
     SnapshotRequest, SnapshotStorage,
@@ -210,127 +211,6 @@ pub(crate) struct RemoteSkillProbe {
     pub(crate) description: Option<String>,
 }
 
-async fn probe_github_skill_md(
-    owner: &str,
-    repo: &str,
-    branch: &str,
-    skill_name: &str,
-    repo_subpath: &str,
-) -> Result<(String, String, Option<String>), String> {
-    // We need both the bytes (for hashing + saving) and the parsed front matter
-    // (for description). fetch_github_bytes once, then derive everything from it.
-    let raw_url = format!(
-        "https://raw.githubusercontent.com/{}/{}/{}/SKILL.md",
-        owner,
-        repo,
-        branch.trim_start_matches('/'),
-    );
-    let bytes = fetch_github_bytes(&raw_url).await?;
-
-    // Write into a temp dir so hash functions (which expect a directory) work.
-    let tmp_dir = std::env::temp_dir().join(format!("skill-probe-{}", skill_name));
-    fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
-    let md_path = tmp_dir.join("SKILL.md");
-    fs::write(&md_path, &bytes).map_err(|e| e.to_string())?;
-    // Capture the relative path used for this probe so we can attribute errors.
-    let _ = repo_subpath;
-
-    let content_hash = crate::hash::compute_content_hash(&tmp_dir).unwrap_or_default();
-    let core_hash = crate::hash::compute_core_hash(&md_path).unwrap_or_default();
-    let content_str = String::from_utf8_lossy(&bytes).to_string();
-    let description = crate::scanner::parse_front_matter(&content_str, &tmp_dir)
-        .ok()
-        .and_then(|(_, desc)| desc);
-    Ok((content_hash, core_hash, description))
-}
-
-async fn discover_github_skills(market: &Market) -> Result<Vec<RemoteSkillProbe>, Vec<String>> {
-    let owner = market.owner.clone();
-    let repo = market.name.clone();
-    let branch = market.branch.clone();
-    let root_url = github_api_url(&owner, &repo, &branch, "/");
-    let contents: Vec<serde_json::Value> = match fetch_github_json(&root_url).await {
-        Ok(v) => v,
-        Err(e) => return Err(vec![format!("root listing: {}", e)]),
-    };
-
-    let mut probes = Vec::new();
-    let mut errors = Vec::new();
-
-    match market.layout.as_str() {
-        "root" => {
-            // The whole repo is one skill. Skill name defaults to the repo
-            // name (matches directory-style identity), but the YAML front matter
-            // can override it via `name:` once we download SKILL.md.
-            let skill_name = repo.clone();
-            let remote_url = format!("https://github.com/{}/{}/tree/{}", owner, repo, branch);
-            let ssot = match ssot_path(&skill_name, 0) {
-                Ok(p) => p,
-                Err(e) => {
-                    errors.push(format!("{}: ssot path error: {}", skill_name, e));
-                    return Err(errors);
-                }
-            };
-            match probe_github_skill_md(&owner, &repo, &branch, &skill_name, "/").await {
-                Ok((content_hash, core_hash, description)) => probes.push(RemoteSkillProbe {
-                    skill_name,
-                    remote_url,
-                    repo_path: String::new(),
-                    skill_md_repo_path: "/SKILL.md".to_string(),
-                    ssot_path: ssot.to_string_lossy().to_string(),
-                    remote_content_hash: content_hash,
-                    remote_core_hash: core_hash,
-                    description,
-                }),
-                Err(e) => errors.push(format!("{}: {}", skill_name, e)),
-            }
-        }
-        _ => {
-            // Default layout: each subdirectory of the repo root is a skill.
-            // Iterate the root entries; for every directory, look for SKILL.md.
-            for entry in contents {
-                let entry_type = entry.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                let entry_name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                if entry_type != "dir" || entry_name.is_empty() {
-                    continue;
-                }
-                let skill_name = entry_name.to_string();
-                let remote_url = format!(
-                    "https://github.com/{}/{}/tree/{}/{}",
-                    owner, repo, branch, skill_name
-                );
-                let ssot = match ssot_path(&skill_name, 0) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        errors.push(format!("{}: ssot path error: {}", skill_name, e));
-                        continue;
-                    }
-                };
-                let subpath = format!("/{}", skill_name);
-                match probe_github_skill_md(&owner, &repo, &branch, &skill_name, &subpath).await {
-                    Ok((content_hash, core_hash, description)) => probes.push(RemoteSkillProbe {
-                        repo_path: market_snapshot::normalize_repo_path(&skill_name).unwrap_or_default(),
-                        skill_name,
-                        remote_url,
-                        skill_md_repo_path: format!("{}/SKILL.md", subpath),
-                        ssot_path: ssot.to_string_lossy().to_string(),
-                        remote_content_hash: content_hash,
-                        remote_core_hash: core_hash,
-                        description,
-                    }),
-                    Err(e) => errors.push(format!("{}: {}", skill_name, e)),
-                }
-            }
-        }
-    }
-
-    if probes.is_empty() && !errors.is_empty() {
-        Err(errors)
-    } else {
-        Ok(probes)
-    }
-}
-
 /// Build the index entry for a root-layout market from an already-verified
 /// snapshot directory (#31).
 ///
@@ -417,6 +297,98 @@ pub(crate) fn index_root_market_from_snapshot(
     Ok(vec![probe])
 }
 
+/// Index a skill-collection market from a complete, verified repository
+/// snapshot (#32).
+///
+/// Unlike [index_root_market_from_snapshot], the repository is not assumed to
+/// hold one skill at its root: the snapshot is scanned recursively with the
+/// layout-agnostic rule from `ops::market_discovery`, so skills at any depth are
+/// indexed with their normalized `repo_path` and a matching display URL.
+///
+/// A download/extraction failure surfaces as an error list and leaves the
+/// previous index untouched; a repository that simply contains no skill is
+/// reported as such (it does not invalidate the snapshot).
+pub(crate) fn index_tree_market_from_snapshot(
+    market: &Market,
+    network: &dyn MarketNetwork,
+    storage: &dyn SnapshotStorage,
+) -> Result<Vec<RemoteSkillProbe>, Vec<String>> {
+    let market_key = market_key_for(&market.owner, &market.name).map_err(|e| vec![e])?;
+    let request = SnapshotRequest {
+        owner: &market.owner,
+        repo: &market.name,
+        branch: &market.branch,
+        market_key: &market_key,
+    };
+    let snapshot = market_snapshot::materialize_tree(network, storage, &request)
+        .map_err(|e| vec![format!("snapshot: {}", e)])?;
+    log::info!(
+        "market snapshot ready: {}/{}@{} -> {} ({} files, cache key {})",
+        market.owner,
+        market.name,
+        snapshot.commit_sha,
+        snapshot.root.display(),
+        snapshot.file_count,
+        snapshot.market_key
+    );
+
+    let report = market_discovery::discover_skills(&snapshot.root, &market.name);
+    // A per-skill problem is recorded with its `repo_path` and never fatal: the
+    // skill is still indexed under its directory name, so it must stay out of
+    // the returned errors — the UI reports any non-empty error list as a failed
+    // sync. Only a scan that produced no skill at all is a failure.
+    for error in &report.errors {
+        log::warn!(
+            "market discovery: {}/{} {}",
+            market.owner,
+            market.name,
+            error
+        );
+    }
+    if report.skills.is_empty() {
+        return if report.errors.is_empty() {
+            // The scan completed; the repository simply holds no skill.
+            Ok(Vec::new())
+        } else {
+            Err(report.errors)
+        };
+    }
+
+    let mut probes = Vec::with_capacity(report.skills.len());
+    for skill in report.skills {
+        // The SSOT location is a local concern; a name that cannot become a
+        // single directory only loses this one skill.
+        let ssot = match ssot_path(&skill.name, 0) {
+            Ok(path) => path,
+            Err(e) => {
+                log::warn!(
+                    "market discovery: /{}: ssot path error: {}",
+                    skill.repo_path,
+                    e
+                );
+                continue;
+            }
+        };
+        probes.push(RemoteSkillProbe {
+            remote_url: market_discovery::remote_url_for(
+                &market.owner,
+                &market.name,
+                &market.branch,
+                &skill.repo_path,
+            ),
+            repo_path: skill.repo_path,
+            skill_md_repo_path: skill.skill_md_repo_path,
+            skill_name: skill.name,
+            ssot_path: ssot.to_string_lossy().to_string(),
+            remote_content_hash: skill.content_hash,
+            remote_core_hash: skill.core_hash,
+            description: skill.description,
+        });
+    }
+
+    Ok(probes)
+}
+
 async fn scan_github_market(db: &Database, market: &Market) -> Result<MarketSyncResult, String> {
     // Root-layout markets (the whole repository is one skill) are indexed from a
     // complete, verified commit snapshot instead of a single SKILL.md fetch, so
@@ -444,8 +416,20 @@ async fn scan_github_market(db: &Database, market: &Market) -> Result<MarketSync
             }
         }
     } else {
-        match discover_github_skills(market).await {
-            Ok(p) => p,
+        // Skill-collection markets are indexed from the same verified commit
+        // snapshot and scanned recursively (#32), so nested skills are found at
+        // any depth and a partial download is never indexed.
+        let market_owned = market.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let network = GitHubArchiveNetwork::from_settings()
+                .map_err(|e| vec![format!("snapshot network: {}", e)])?;
+            index_tree_market_from_snapshot(&market_owned, &network, &AppPathSnapshotStorage)
+        })
+        .await
+        .map_err(|e| format!("snapshot task failed: {}", e))?;
+
+        match outcome {
+            Ok(probes) => probes,
             Err(errs) => {
                 return Ok(MarketSyncResult {
                     market_id: market.id,
@@ -810,6 +794,31 @@ pub fn list_remote_skills(db: State<'_, DbState>, market_id: Option<i64>) -> Res
     db.list_remote_skills(market_id)
 }
 
+/// Raw URL of a skill's `SKILL.md` for the single-file download that
+/// `download_remote_skill_to_ssot` performs today.
+///
+/// The repository-relative path recorded by the snapshot indexer (#31/#32) is
+/// authoritative, so nested skills and skills whose front-matter name differs
+/// from their directory resolve to the right file. A row indexed before
+/// `repo_path` existed carries an empty path on a `subdir` market; those keep
+/// their historical `/<skill_name>/SKILL.md` address. The cache-based install
+/// that copies the whole skill directory replaces this with #33.
+pub(crate) fn remote_skill_md_raw_url(market: &Market, skill: &RemoteSkill) -> String {
+    let base = format!(
+        "https://raw.githubusercontent.com/{}/{}/{}",
+        market.owner,
+        market.name,
+        market.branch.trim_start_matches('/')
+    );
+    if !skill.repo_path.is_empty() {
+        return format!("{}/{}/SKILL.md", base, skill.repo_path);
+    }
+    match market.layout.as_str() {
+        "root" => format!("{base}/SKILL.md"),
+        _ => format!("{}/{}/SKILL.md", base, skill.skill_name),
+    }
+}
+
 #[tauri::command]
 pub async fn download_remote_skill_to_ssot(db: State<'_, DbState>, remote_skill_id: i64) -> Result<SyncResult, String> {
     let skill = db.list_remote_skills(None)?
@@ -824,19 +833,8 @@ pub async fn download_remote_skill_to_ssot(db: State<'_, DbState>, remote_skill_
     let ssot = PathBuf::from(&skill.ssot_path);
     fs::create_dir_all(&ssot).map_err(|e| e.to_string())?;
 
-    // Build the SKILL.md raw URL based on the market's layout.
-    // root  → raw.githubusercontent.com/{owner}/{repo}/{branch}/SKILL.md
-    // subdir→ raw.githubusercontent.com/{owner}/{repo}/{branch}/{skill_name}/SKILL.md
-    let raw_url = match market.layout.as_str() {
-        "root" => format!(
-            "https://raw.githubusercontent.com/{}/{}/{}/SKILL.md",
-            market.owner, market.name, market.branch
-        ),
-        _ => format!(
-            "https://raw.githubusercontent.com/{}/{}/{}/{}/SKILL.md",
-            market.owner, market.name, market.branch, skill.skill_name
-        ),
-    };
+    let raw_url = remote_skill_md_raw_url(&market, &skill);
+
 
     let bytes = match fetch_github_bytes(&raw_url).await {
         Ok(b) => b,

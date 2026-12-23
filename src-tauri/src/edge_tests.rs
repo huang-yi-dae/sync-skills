@@ -1370,3 +1370,338 @@ fn market_root_market_index_rejects_unverified_snapshot() {
         .join(ROOT_MARKET_SHA)
         .exists());
 }
+
+// ==================== recursive market discovery (#32) ====================
+
+const TREE_MARKET_SHA: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+/// A skill-collection repository: no SKILL.md at the root, skills one level
+/// down and several levels down, plus the entries that must never be indexed.
+fn tree_market_archive() -> Vec<u8> {
+    repository_zip(&[
+        ("repo-abc/README.md", "# repo"),
+        (
+            "repo-abc/flat/SKILL.md",
+            "---\nname: flat\ndescription: Flat skill\n---\nbody",
+        ),
+        (
+            "repo-abc/skills/eng/code-review/SKILL.md",
+            "---\nname: code-review\ndescription: Review skill\n---\nbody",
+        ),
+        (
+            "repo-abc/skills/eng/code-review/references/checklist.md",
+            "aux",
+        ),
+        ("repo-abc/broken/SKILL.md", "---\nname: [unclosed\n---\nbody"),
+        (
+            "repo-abc/skills/meta/SKILL.md",
+            "---\ndescription: no name in the front matter\n---\nbody",
+        ),
+        (
+            "repo-abc/skills/group/SKILL.md",
+            "---\nname: group\n---\nbody",
+        ),
+        (
+            "repo-abc/skills/group/nested/SKILL.md",
+            "---\nname: must-not-be-indexed\n---\nbody",
+        ),
+        (
+            "repo-abc/.hidden/SKILL.md",
+            "---\nname: hidden\n---\nbody",
+        ),
+        (
+            "repo-abc/__MACOSX/._flat/SKILL.md",
+            "---\nname: archive-metadata\n---\nbody",
+        ),
+        ("repo-abc/Thumbs.db", "junk"),
+    ])
+}
+
+fn tree_market_network(archive: Vec<u8>) -> StaticSnapshotNetwork {
+    StaticSnapshotNetwork {
+        sha: TREE_MARKET_SHA.to_string(),
+        archive: Ok(archive),
+    }
+}
+
+fn tree_snapshot_path(cache: &Path) -> std::path::PathBuf {
+    cache.join("owner--repo").join(TREE_MARKET_SHA)
+}
+
+#[test]
+fn market_tree_market_indexes_skills_at_any_depth_from_a_verified_snapshot() {
+    let cache = tempdir().unwrap();
+    let storage = crate::ops::market_snapshot::FixedSnapshotStorage::new(cache.path());
+    let market = test_market("owner", "repo", "subdir");
+
+    let probes = crate::commands::market::index_tree_market_from_snapshot(
+        &market,
+        &tree_market_network(tree_market_archive()),
+        &storage,
+    )
+    .unwrap();
+
+    let mut names: Vec<&str> = probes.iter().map(|p| p.skill_name.as_str()).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["broken", "code-review", "flat", "group", "meta"],
+        "one-level and deeply nested skills are indexed exactly once"
+    );
+    // AC4: the broken front matter did not block anything — its skill is still
+    // indexed (under its directory name) and the scan itself succeeded.
+    assert!(by_name_contains(&probes, "broken"));
+
+    // AC2: `skills/group` owns its subtree, so `skills/group/nested` is not a
+    // second skill. AC3: the hidden and archive-metadata trees are gone.
+    assert!(!names.contains(&"must-not-be-indexed"));
+    assert!(!names.contains(&"hidden"));
+    assert!(!names.contains(&"archive-metadata"));
+
+    let by_name: std::collections::HashMap<&str, &crate::commands::market::RemoteSkillProbe> =
+        probes.iter().map(|p| (p.skill_name.as_str(), p)).collect();
+
+    // AC4: no usable `name` in the front matter -> directory name.
+    assert_eq!(by_name["meta"].repo_path, "skills/meta");
+    assert_eq!(
+        by_name["meta"].description.as_deref(),
+        Some("no name in the front matter")
+    );
+
+    // AC5: repository-relative path and display URL per skill.
+    for (name, repo_path, expected_url) in [
+        (
+            "flat",
+            "flat",
+            "https://github.com/owner/repo/tree/main/flat",
+        ),
+        (
+            "code-review",
+            "skills/eng/code-review",
+            "https://github.com/owner/repo/tree/main/skills/eng/code-review",
+        ),
+        (
+            "group",
+            "skills/group",
+            "https://github.com/owner/repo/tree/main/skills/group",
+        ),
+    ] {
+        assert_eq!(by_name[name].repo_path, repo_path, "repo_path of {name}");
+        assert_eq!(
+            by_name[name].remote_url, expected_url,
+            "display URL of {name}"
+        );
+        assert_eq!(
+            by_name[name].skill_md_repo_path,
+            format!("/{repo_path}/SKILL.md"),
+            "SKILL.md path of {name}"
+        );
+        assert!(
+            !by_name[name].remote_content_hash.is_empty()
+                && !by_name[name].remote_core_hash.is_empty()
+        );
+    }
+
+    // The whole repository is cached, not just the SKILL.md files.
+    let snapshot = tree_snapshot_path(cache.path());
+    assert!(snapshot.join("README.md").is_file());
+    assert!(snapshot
+        .join("skills")
+        .join("eng")
+        .join("code-review")
+        .join("SKILL.md")
+        .is_file());
+    assert!(
+        snapshot
+            .join("skills")
+            .join("eng")
+            .join("code-review")
+            .join("references")
+            .join("checklist.md")
+            .is_file(),
+        "auxiliary files are part of the snapshot (#33 installs them)"
+    );
+}
+
+fn by_name_contains(probes: &[crate::commands::market::RemoteSkillProbe], name: &str) -> bool {
+    probes.iter().any(|probe| probe.skill_name == name)
+}
+
+#[test]
+fn market_tree_market_reports_a_repository_without_skills_as_an_empty_scan() {
+    let cache = tempdir().unwrap();
+    let storage = crate::ops::market_snapshot::FixedSnapshotStorage::new(cache.path());
+    let market = test_market("owner", "repo", "subdir");
+    let archive = repository_zip(&[("repo-abc/README.md", "# no skills here")]);
+
+    let probes = crate::commands::market::index_tree_market_from_snapshot(
+        &market,
+        &tree_market_network(archive),
+        &storage,
+    )
+    .unwrap();
+
+    // Not a failure: the scan completed. `skills_found = 0` with no errors is
+    // what the UI already renders as "no skill found in this repository", and
+    // reporting it as an error would raise the "sync failed" toast instead.
+    assert!(probes.is_empty());
+    // A tree without any SKILL.md is still a valid snapshot (download and
+    // extraction succeeded), so the cache entry stays usable.
+    assert!(tree_snapshot_path(cache.path()).is_dir());
+}
+
+#[test]
+fn market_tree_market_rejects_failed_download() {
+    let cache = tempdir().unwrap();
+    let storage = crate::ops::market_snapshot::FixedSnapshotStorage::new(cache.path());
+    let market = test_market("owner", "repo", "subdir");
+    let failing = StaticSnapshotNetwork {
+        sha: TREE_MARKET_SHA.to_string(),
+        archive: Err("HTTP 404 (not found or private)".to_string()),
+    };
+
+    let errors =
+        crate::commands::market::index_tree_market_from_snapshot(&market, &failing, &storage)
+            .unwrap_err();
+
+    assert!(errors.iter().any(|e| e.contains("404")), "{errors:?}");
+    assert!(!tree_snapshot_path(cache.path()).exists());
+}
+
+#[test]
+fn market_tree_probes_persist_repo_path_and_display_url_in_the_listing() {
+    let cache = tempdir().unwrap();
+    let storage = crate::ops::market_snapshot::FixedSnapshotStorage::new(cache.path());
+    let market = test_market("owner", "repo", "subdir");
+    let probes = crate::commands::market::index_tree_market_from_snapshot(
+        &market,
+        &tree_market_network(tree_market_archive()),
+        &storage,
+    )
+    .unwrap();
+
+    let db = Database::new_in_memory().unwrap();
+    let stored = db
+        .upsert_market(
+            "github",
+            "owner",
+            "repo",
+            "main",
+            "https://github.com/owner/repo",
+            "subdir",
+        )
+        .unwrap();
+    for probe in &probes {
+        db.upsert_remote_skill(
+            stored.id,
+            &probe.skill_name,
+            probe.description.as_deref(),
+            &probe.remote_url,
+            &probe.ssot_path,
+            &probe.repo_path,
+            &probe.remote_content_hash,
+            &probe.remote_core_hash,
+            false,
+            None,
+        )
+        .unwrap();
+    }
+
+    let listed = db.list_remote_skills(Some(stored.id)).unwrap();
+    assert_eq!(listed.len(), probes.len(), "one row per discovered skill");
+    let nested = listed
+        .iter()
+        .find(|row| row.skill_name == "code-review")
+        .unwrap();
+    assert_eq!(nested.repo_path, "skills/eng/code-review");
+    assert_eq!(
+        nested.remote_url,
+        "https://github.com/owner/repo/tree/main/skills/eng/code-review"
+    );
+    let one_level = listed.iter().find(|row| row.skill_name == "flat").unwrap();
+    assert_eq!(one_level.repo_path, "flat");
+    assert_eq!(
+        one_level.remote_url,
+        "https://github.com/owner/repo/tree/main/flat"
+    );
+}
+
+#[test]
+fn market_tree_content_hash_matches_the_single_file_ssot_copy() {
+    let cache = tempdir().unwrap();
+    let storage = crate::ops::market_snapshot::FixedSnapshotStorage::new(cache.path());
+    let market = test_market("owner", "repo", "subdir");
+
+    let probes = crate::commands::market::index_tree_market_from_snapshot(
+        &market,
+        &tree_market_network(tree_market_archive()),
+        &storage,
+    )
+    .unwrap();
+    let nested = probes
+        .iter()
+        .find(|p| p.skill_name == "code-review")
+        .unwrap();
+
+    // `download_remote_skill_to_ssot` writes SKILL.md alone into SSOT and
+    // `check_remote_updates` hashes that directory: a whole-tree remote hash
+    // would make every skill that ships auxiliary files look permanently
+    // outdated until the cache install (#33) copies the whole directory.
+    let ssot_shape = tempdir().unwrap();
+    fs::copy(
+        tree_snapshot_path(cache.path())
+            .join("skills")
+            .join("eng")
+            .join("code-review")
+            .join("SKILL.md"),
+        ssot_shape.path().join("SKILL.md"),
+    )
+    .unwrap();
+    assert_eq!(
+        nested.remote_content_hash,
+        hash::compute_content_hash(ssot_shape.path()).unwrap()
+    );
+}
+
+#[test]
+fn market_single_file_download_resolves_skill_md_by_repo_path() {
+    let skill = |name: &str, repo_path: &str| crate::models::RemoteSkill {
+        id: 1,
+        market_id: 1,
+        skill_name: name.to_string(),
+        description: None,
+        remote_url: String::new(),
+        ssot_path: String::new(),
+        repo_path: repo_path.to_string(),
+        remote_content_hash: String::new(),
+        remote_core_hash: String::new(),
+        is_installed: false,
+        installed_at: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    // Nested skill: the path recorded by the indexer wins over the name.
+    let nested = test_market("owner", "repo", "subdir");
+    assert_eq!(
+        crate::commands::market::remote_skill_md_raw_url(
+            &nested,
+            &skill("code-review", "skills/eng/code-review")
+        ),
+        "https://raw.githubusercontent.com/owner/repo/main/skills/eng/code-review/SKILL.md"
+    );
+
+    // Root skill of a root market.
+    let root = test_market("karpathy", "skill", "root");
+    assert_eq!(
+        crate::commands::market::remote_skill_md_raw_url(&root, &skill("demo", "")),
+        "https://raw.githubusercontent.com/karpathy/skill/main/SKILL.md"
+    );
+
+    // Row indexed before `repo_path` existed: an empty path on a collection
+    // market keeps its historical `/<skill_name>/SKILL.md` address.
+    assert_eq!(
+        crate::commands::market::remote_skill_md_raw_url(&nested, &skill("legacy", "")),
+        "https://raw.githubusercontent.com/owner/repo/main/legacy/SKILL.md"
+    );
+}
