@@ -283,6 +283,32 @@ pub fn validate_snapshot(repo_root: &Path) -> Result<usize, String> {
     Ok(files)
 }
 
+/// Validate an extracted tree for a repository whose skills may live in nested
+/// directories (#32).
+///
+/// Such a repository does not have to carry a `SKILL.md` at its root: the
+/// recursive scan in [`crate::ops::market_discovery`] finds skills anywhere
+/// below it. This variant therefore only requires a readable, non-empty tree, so
+/// a *download/extraction* problem stays distinct from a *content* problem — a
+/// repository that simply contains no skill is reported by the scan as
+/// "no skill found", not as an invalid snapshot.
+pub fn validate_snapshot_tree(repo_root: &Path) -> Result<usize, String> {
+    if !repo_root.is_dir() {
+        return Err(format!(
+            "snapshot root is not a directory: {}",
+            repo_root.display()
+        ));
+    }
+    let files = count_files(repo_root)?;
+    if files == 0 {
+        return Err(format!("snapshot is empty: {}", repo_root.display()));
+    }
+    Ok(files)
+}
+
+/// The validation step applied to an extracted repository tree.
+pub type SnapshotValidator = fn(&Path) -> Result<usize, String>;
+
 fn count_files(dir: &Path) -> Result<usize, String> {
     let mut count = 0usize;
     let entries = fs::read_dir(dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
@@ -412,6 +438,30 @@ pub fn materialize(
     storage: &dyn SnapshotStorage,
     request: &SnapshotRequest,
 ) -> Result<VerifiedSnapshot, String> {
+    materialize_with(network, storage, request, validate_snapshot)
+}
+
+/// Download, extract, validate and publish one snapshot for a repository whose
+/// skills may live at any depth (#32).
+///
+/// Same pipeline as [`materialize`]; only the validation step differs: a nested
+/// repository is accepted without a root `SKILL.md` (see
+/// [`validate_snapshot_tree`]). Extraction still happens in staging and is
+/// published by rename, so a failure never leaves a usable snapshot behind.
+pub fn materialize_tree(
+    network: &dyn MarketNetwork,
+    storage: &dyn SnapshotStorage,
+    request: &SnapshotRequest,
+) -> Result<VerifiedSnapshot, String> {
+    materialize_with(network, storage, request, validate_snapshot_tree)
+}
+
+fn materialize_with(
+    network: &dyn MarketNetwork,
+    storage: &dyn SnapshotStorage,
+    request: &SnapshotRequest,
+    validate: SnapshotValidator,
+) -> Result<VerifiedSnapshot, String> {
     let cache_root = storage.cache_root()?;
     let commit_sha = validate_commit_sha(&network.resolve_commit_sha(
         request.owner,
@@ -429,7 +479,7 @@ pub fn materialize(
     fs::create_dir_all(&staging)
         .map_err(|e| format!("failed to create snapshot staging dir {}: {e}", staging.display()))?;
 
-    let outcome = publish_into(network, request, &commit_sha, &staging, &final_dir);
+    let outcome = publish_into(network, request, &commit_sha, &staging, &final_dir, validate);
     // Staging is scratch space either way; a failed run leaves nothing valid.
     let _ = fs::remove_dir_all(&staging);
     let (root, file_count) = outcome?;
@@ -448,6 +498,7 @@ fn publish_into(
     commit_sha: &str,
     staging: &Path,
     final_dir: &Path,
+    validate: SnapshotValidator,
 ) -> Result<(PathBuf, usize), String> {
     let archive = network.download_archive(request.owner, request.repo, commit_sha)?;
     if archive.is_empty() {
@@ -463,7 +514,7 @@ fn publish_into(
     extract_zip(&archive, &unpacked)?;
 
     let repo_root = locate_repo_root(&unpacked)?;
-    let file_count = validate_snapshot(&repo_root)?;
+    let file_count = validate(&repo_root)?;
 
     if final_dir.exists() {
         fs::remove_dir_all(final_dir)
